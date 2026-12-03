@@ -21,7 +21,7 @@ Quem chama: o lancador.pyw (casca). Saida 10 = reiniciar (versao nova do atualiz
 Uso: pythonw atualizador.py            (fundo, sem janela)
      pythonw atualizador.py --painel   (janela: estado, botoes e recados ao Claude)
 """
-VERSAO = 2
+VERSAO = 3
 
 import datetime
 import hashlib
@@ -49,7 +49,8 @@ APP = os.environ.get("ROCKETO_APP") or os.path.dirname(os.path.abspath(__file__)
 TEMP = os.environ.get("ROCKETO_TEMP") or os.environ.get("TEMP") or tempfile.gettempdir()
 SEM_JANELA = 0x08000000 if WIN else 0
 NOTION_VER = "2022-06-28"
-PADRAO = {"intervalo_s": 60, "auto_min": 30, "log_kb_inicial": 60, "log_kb_max": 300,
+PADRAO = {"intervalo_s": 60, "intervalo_rapido_s": 5, "rapido_min": 30, "intervalo_ocioso_s": 300, "ocioso_min": 10,
+          "auto_min": 30, "log_kb_inicial": 60, "log_kb_max": 300,
           "fotos_max": 8, "fotos_primeira": 3,
           "auto_itens": ["log_vento", "log_claude", "status_vento", "soldado_estado"]}
 
@@ -869,15 +870,72 @@ def aplica_pendentes():
 
 
 # ---------------------------------------------------------------- Notion: sinal, versoes, pedidos, estado
+_conexao = [None]
+
+
 def le_sinal():
-    r = notion("GET", "pages/%s/properties/%s" % (CFG["ids"]["sinal"], CFG["prop_versao"]))
-    return r.get("number")
+    """Le so o numero do sinal, numa conexao que fica aberta (gasta menos internet no modo de 5 s)."""
+    import http.client
+    caminho = "/v1/pages/%s/properties/%s" % (CFG["ids"]["sinal"], CFG["prop_versao"])
+    cab = {"Authorization": "Bearer " + CFG["notion"], "Notion-Version": NOTION_VER}
+    for t in range(2):
+        try:
+            if _conexao[0] is None:
+                _conexao[0] = http.client.HTTPSConnection("api.notion.com", timeout=30, context=_CTX)
+            _conexao[0].request("GET", caminho, headers=cab)
+            r = _conexao[0].getresponse()
+            corpo = r.read()
+            if r.status != 200:
+                raise RuntimeError("Notion %s no sinal: %s" % (r.status, corpo[:200].decode("utf-8", "replace")))
+            return json.loads(corpo.decode("utf-8")).get("number")
+        except (OSError, http.client.HTTPException):
+            try:
+                _conexao[0].close()
+            except Exception:
+                pass
+            _conexao[0] = None
+            if t:
+                raise
+
+
+def ocioso_s():
+    """Segundos sem teclado e mouse no Windows (0 fora do Windows)."""
+    if not WIN:
+        return float(os.environ.get("ROCKETO_OCIOSO_S", "0"))
+    try:
+        import ctypes
+
+        class LII(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+        lii = LII()
+        lii.cbSize = ctypes.sizeof(LII)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        return ((ctypes.windll.kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        return 0.0
+
+
+def intervalo_agora():
+    """5 s enquanto chegam versoes ou pedidos (trabalho em curso), 60 s normal, 5 min com o PC parado."""
+    agora = time.time()
+    if agora < EST.get("rapido_ate", 0):
+        return max(3, int(REMOTA.get("intervalo_rapido_s", 5))), "rapido"
+    if ocioso_s() > float(REMOTA.get("ocioso_min", 10)) * 60:
+        return max(5, int(REMOTA.get("intervalo_ocioso_s", 300))), "parado"
+    return max(5, int(REMOTA.get("intervalo_s", 60))), "normal"
+
+
+def modo_rapido():
+    EST["rapido_ate"] = time.time() + float(REMOTA.get("rapido_min", 30)) * 60
 
 
 def checa(forcar=False):
     s = le_sinal()
     if not forcar and s == EST.get("sinal") and not EST.get("repetir"):
         return
+    if s != EST.get("sinal") and EST.get("sinal") is not None:
+        modo_rapido()   # chegou versao ou pedido: tem alguem trabalhando, olha a cada 5 s por um tempo
     linhas = {}
     for l in consulta(CFG["ids"]["versoes"]):
         nome = (val(l["properties"].get("Nome")) or "").strip()
@@ -927,7 +985,8 @@ def publica_estado(forcar=False):
            "pendentes": {n: it["versao"] for n, it in (EST.get("pendentes") or {}).items()},
            "pastas": EST.get("pastas", {}), "erros": EST.get("erros", [])[-5:],
            "historico": EST.get("historico", [])[-5:], "vento": EST.get("vento_msg", ""),
-           "python": sys.version.split()[0], "config": {k: REMOTA.get(k) for k in ("intervalo_s", "auto_min")}}
+           "python": sys.version.split()[0], "modo": EST.get("modo", ""),
+           "config": {k: REMOTA.get(k) for k in ("intervalo_s", "intervalo_rapido_s", "intervalo_ocioso_s", "auto_min")}}
     h = hashlib.sha1(json.dumps(est, sort_keys=True).encode()).hexdigest()
     if not forcar and h == EST.get("estado_hash") and time.time() - EST.get("estado_quando", 0) < 1800:
         return
@@ -1010,6 +1069,7 @@ def principal(max_voltas=None):
         return 0
     log("atualizador v%d ligado (python %s)" % (VERSAO, sys.version.split()[0]))
     t_notion = 0.0
+    t_checou = 0.0
     t_auto = time.time() + 120
     t_vivo = 0.0
     t_primeiro = 0.0
@@ -1040,12 +1100,20 @@ def principal(max_voltas=None):
                 erro("primeiro envio: %s" % e)
         if pedido:
             envia_agora(p, pedido)
+        if forcar or pedido:
+            modo_rapido()
+        iv, modo = intervalo_agora()
+        if modo != EST.get("modo"):
+            EST["modo"] = modo
+            log("modo %s (%d s)" % (modo, iv))
+        t_notion = min(t_notion, t_checou + iv)
         if forcar or agora >= t_notion:
             try:
                 checa(forcar)
             except Exception as e:
                 erro("checagem: %s" % e)
-            t_notion = agora + max(5, int(REMOTA.get("intervalo_s", 60)))
+            t_checou = agora
+            t_notion = agora + intervalo_agora()[0]
         if EST.get("pendentes") and (agora >= t_aplica or forcar):
             t_aplica = agora + 10
             try:
@@ -1183,6 +1251,10 @@ def painel():
             texto += "\nEsperando o script parar para trocar: " + ", ".join(est["pendentes"])
         if est.get("checado"):
             texto += "\nUltima checagem: " + est["checado"][11:16]
+        modos = {"rapido": "rapido (a cada 5 s, chegando versoes)", "normal": "normal (a cada 1 min)",
+                 "parado": "PC parado (a cada 5 min)"}
+        if est.get("modo"):
+            texto += "   Modo: " + modos.get(est["modo"], est["modo"])
         if est.get("erros"):
             texto += "\nUltimo erro: " + est["erros"][-1][:90]
         det.config(text=texto)
