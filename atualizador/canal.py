@@ -540,6 +540,21 @@ def ps(script, tempo=60):
                           capture_output=True, timeout=tempo)
 
 
+def versao_txt(x):
+    """VERSAO = N de um caminho ou de bytes; 0 se nao achar."""
+    import re
+    try:
+        if isinstance(x, bytes):
+            t = x.decode("utf-8", "replace")
+        else:
+            with open(x, "r", encoding="utf-8", errors="replace") as f:
+                t = f.read()
+        m = re.search(r"(?m)^VERSAO = (\d+)", t)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
 def ultimas(caminho, n=8):
     try:
         with open(caminho, "r", encoding="utf-8", errors="replace") as f:
@@ -559,11 +574,15 @@ def main():
     marca = time.strftime("%Y%m%d%H%M%S")
     for nome, b64 in ARQS.items():
         alvo = os.path.join(DEST, nome)
+        novo = base64.b64decode("".join(b64.split()))
+        if nome == "atualizador.py" and versao_txt(alvo) > versao_txt(novo):
+            print("  O Atualizador instalado ja e mais novo (v%d): fica." % versao_txt(alvo))
+            continue
         if os.path.exists(alvo):
             os.makedirs(os.path.join(DEST, "guardados"), exist_ok=True)
             shutil.copy2(alvo, os.path.join(DEST, "guardados", nome + "." + marca))
         with open(alvo, "wb") as f:
-            f.write(base64.b64decode("".join(b64.split())))
+            f.write(novo)
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.exists(pyw):
         pyw = sys.executable

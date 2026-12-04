@@ -21,7 +21,7 @@ Quem chama: o lancador.pyw (casca). Saida 10 = reiniciar (versao nova do atualiz
 Uso: pythonw atualizador.py            (fundo, sem janela)
      pythonw atualizador.py --painel   (janela: estado, botoes e recados ao Claude)
 """
-VERSAO = 3
+VERSAO = 4
 
 import datetime
 import hashlib
@@ -796,6 +796,65 @@ def cria_atalho(nome, it):
     log("atalho criado: %s" % rotulo)
 
 
+INICIO_PS = r"""
+$w = New-Object -ComObject WScript.Shell
+$c = Join-Path ([Environment]::GetFolderPath('Startup')) 'Rocketo Atualizador.lnk'
+$alvo = '@PYW@'
+$arg = '"@APP@\lancador.pyw"'
+$r = 'ok'
+if (Test-Path -LiteralPath $c) {
+  $s = $w.CreateShortcut($c)
+  if ($s.TargetPath -ne $alvo -or $s.Arguments -ne $arg) { $r = 'corrigido' }
+} else { $r = 'criado' }
+if ($r -ne 'ok') {
+  $s = $w.CreateShortcut($c); $s.TargetPath = $alvo; $s.Arguments = $arg
+  $s.WorkingDirectory = '@APP@'; $s.Description = 'Atualizador do Rocketo'; $s.Save()
+}
+$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'
+try {
+  $v = (Get-ItemProperty -LiteralPath $k -Name 'Rocketo Atualizador.lnk' -ErrorAction Stop).'Rocketo Atualizador.lnk'
+  if (($v[0] -band 1) -eq 1) {
+    Set-ItemProperty -LiteralPath $k -Name 'Rocketo Atualizador.lnk' -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0))
+    $r = $r + '+religado'
+  }
+} catch {}
+if (Test-Path -LiteralPath $c) { Write-Output $r } else { Write-Output 'falhou' }
+"""
+
+
+def garante_inicio():
+    """Abre com o Windows: confere o atalho em Inicializar; recria se sumiu ou mudou e religa se foi desligado
+    no Gerenciador de Tarefas (aba Aplicativos de inicializacao). Guarda o resultado para o estado."""
+    if not WIN:
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+        desde_boot = int(ctypes.windll.kernel32.GetTickCount64() // 1000)
+    except Exception:
+        desde_boot = -1
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    q = lambda x: x.replace("'", "''")
+    try:
+        r = powershell(INICIO_PS.replace("@PYW@", q(pyw)).replace("@APP@", q(APP)), 60)
+        res = (r.stdout.decode("cp850", "replace").strip().splitlines() or ["sem resposta"])[-1]
+        if r.returncode != 0 and res == "sem resposta":
+            res = "erro: " + r.stderr.decode("cp850", "replace").strip()[:200]
+    except Exception as e:
+        res = "erro: %s" % e
+    if "ligou_boot_s" not in EST.get("_sessao", {}):
+        EST.setdefault("_sessao", {})["ligou_boot_s"] = desde_boot
+    ini = {"atalho": res, "quando": datetime.datetime.now().strftime("%d/%m %H:%M"),
+           "ligou_min_depois_do_windows": round(EST["_sessao"]["ligou_boot_s"] / 60, 1) if desde_boot >= 0 else None}
+    if res != "ok" or not EST["_sessao"].get("logou"):
+        EST["_sessao"]["logou"] = True
+        log("abre com o Windows: %s (ligou %s min depois do Windows)" % (res, ini["ligou_min_depois_do_windows"]))
+    EST["inicio_windows"] = ini
+    salva_est()
+
+
 def aplica_pendentes():
     pend = EST.get("pendentes") or {}
     if not pend:
@@ -985,7 +1044,7 @@ def publica_estado(forcar=False):
            "pendentes": {n: it["versao"] for n, it in (EST.get("pendentes") or {}).items()},
            "pastas": EST.get("pastas", {}), "erros": EST.get("erros", [])[-5:],
            "historico": EST.get("historico", [])[-5:], "vento": EST.get("vento_msg", ""),
-           "python": sys.version.split()[0], "modo": EST.get("modo", ""),
+           "python": sys.version.split()[0], "modo": EST.get("modo", ""), "inicio": EST.get("inicio_windows", {}),
            "config": {k: REMOTA.get(k) for k in ("intervalo_s", "intervalo_rapido_s", "intervalo_ocioso_s", "auto_min")}}
     h = hashlib.sha1(json.dumps(est, sort_keys=True).encode()).hexdigest()
     if not forcar and h == EST.get("estado_hash") and time.time() - EST.get("estado_quando", 0) < 1800:
@@ -1068,6 +1127,8 @@ def principal(max_voltas=None):
     if not um_so():
         return 0
     log("atualizador v%d ligado (python %s)" % (VERSAO, sys.version.split()[0]))
+    EST.pop("_sessao", None)
+    t_inicio = 0.0
     t_notion = 0.0
     t_checou = 0.0
     t_auto = time.time() + 120
@@ -1082,6 +1143,12 @@ def principal(max_voltas=None):
         if agora - t_vivo >= 30:
             grava_vivo()
             t_vivo = agora
+        if agora - t_inicio >= 3 * 3600:
+            t_inicio = agora
+            try:
+                garante_inicio()
+            except Exception as e:
+                erro("inicio com o Windows: %s" % e)
         p = pastas()
         if pega_flag(os.path.join(APP, "desligar.txt")):
             log("desligado pelo painel")
